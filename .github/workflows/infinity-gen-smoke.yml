@@ -1,0 +1,123 @@
+name: Infinity Gen - Experimental Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infinity-gen-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke-test:
+    name: Build, test and launch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Canvas system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev
+
+      - name: Install Node dependencies
+        run: npm install
+
+      - name: Syntax validation
+        run: npm run check
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Launch isolated local instance and probe endpoints
+        shell: bash
+        env:
+          HOST: 127.0.0.1
+          PORT: 3187
+          DATABASE_PATH: ./data/smoke-test.sqlite
+          ENABLE_CHAT: "false"
+          ENABLE_PUBLISHER: "false"
+          ADMIN_TOKEN: ci-smoke-test-only-token
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts data
+          {
+            echo "## Infinity Gen smoke test"
+            echo "- Branch: ${GITHUB_REF_NAME}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Node: $(node --version)"
+            echo "- npm: $(npm --version)"
+            echo "- FFmpeg: $(ffmpeg -version | head -n 1 || true)"
+            echo "- Runner memory:"
+            free -h
+          } > artifacts/report.md
+
+          npm start > artifacts/server.log 2>&1 &
+          SERVER_PID=$!
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          READY=0
+          for attempt in $(seq 1 45); do
+            if curl --silent --fail http://127.0.0.1:3187/health > artifacts/health.json; then
+              READY=1
+              break
+            fi
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "Server exited before becoming healthy." | tee -a artifacts/report.md
+              cat artifacts/server.log
+              exit 1
+            fi
+            sleep 2
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Health endpoint did not become ready within 90 seconds." | tee -a artifacts/report.md
+            cat artifacts/server.log
+            exit 1
+          fi
+
+          sleep 3
+          curl --silent --show-error --fail http://127.0.0.1:3187/api/status -o artifacts/status.json
+          curl --silent --show-error --fail http://127.0.0.1:3187/api/games -o artifacts/games.json
+          curl --silent --show-error --fail http://127.0.0.1:3187/api/state -o artifacts/state.json
+          curl --silent --show-error --fail http://127.0.0.1:3187/studio/ -o artifacts/studio.html
+          curl --silent --show-error --fail http://127.0.0.1:3187/overlay/ -o artifacts/overlay.html
+          curl --silent --show-error --fail http://127.0.0.1:3187/overlay.png -o artifacts/overlay.png
+
+          node -e "const fs=require('fs'); for (const f of ['health.json','status.json','games.json','state.json']) JSON.parse(fs.readFileSync('artifacts/'+f,'utf8')); const h=JSON.parse(fs.readFileSync('artifacts/health.json')); if(h.ok!==true) process.exit(1); const s=JSON.parse(fs.readFileSync('artifacts/status.json')); if(s.ok!==true) process.exit(1); console.log('JSON and health assertions passed.');"
+
+          {
+            echo
+            echo "### Endpoint checks"
+            echo "- /health: PASS"
+            echo "- /api/status: PASS"
+            echo "- /api/games: PASS"
+            echo "- /api/state: PASS"
+            echo "- /studio/: PASS"
+            echo "- /overlay/: PASS"
+            echo "- /overlay.png: PASS"
+          } >> artifacts/report.md
+
+      - name: Upload smoke-test report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: infinity-gen-smoke-${{ github.run_number }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7

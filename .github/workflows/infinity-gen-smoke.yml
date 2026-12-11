@@ -2,6 +2,8 @@ name: Infinity Gen - Experimental Smoke Test
 
 on:
   workflow_dispatch:
+  push:
+    branches: [experiment/github-actions-smoke]
 
 permissions:
   contents: read
